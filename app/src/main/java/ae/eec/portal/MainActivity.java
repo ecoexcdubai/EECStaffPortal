@@ -1,0 +1,279 @@
+package ae.eec.portal;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.print.PrintAttributes;
+import android.print.PrintManager;
+import android.provider.MediaStore;
+import android.util.Base64;
+import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
+import android.webkit.MimeTypeMap;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+/**
+ * EEC Portal – the staff portal (cash register, duty roster, attendance, staff requests, IT checklist)
+ * in an Android app. The portal file is inside the app (assets/index.html) and talks to the same
+ * Google Apps Script / Google Sheet as the browser version.
+ */
+public class MainActivity extends Activity {
+
+    /** the portal is served from this secure address inside the app (no internet needed for the page itself) */
+    private static final String HOST = "appassets.androidplatform.net";
+    private static final String START = "https://" + HOST + "/assets/index.html";
+    private static final int PICK_FILES = 41;
+
+    private WebView web;
+    private ValueCallback<Uri[]> fileCallback;
+    private WebView printView;            // kept while Android prints, otherwise it is garbage-collected
+    private long lastBack = 0;
+
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        web = new WebView(this);
+        web.setBackgroundColor(Color.parseColor("#151B3D"));
+        setContentView(web, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);               // keeps the sign-in and settings (localStorage)
+        s.setDatabaseEnabled(true);
+        s.setTextZoom(100);                         // the phone's font size setting does not break the layout
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setSupportMultipleWindows(false);
+        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        s.setUserAgentString(s.getUserAgentString() + " EECPortalApp/" + BuildConfigVersion.name(this));
+
+        web.addJavascriptInterface(new Bridge(), "AndroidApp");
+        web.setWebViewClient(new PortalClient());
+        web.setWebChromeClient(new PortalChrome());
+
+        if (savedInstanceState != null) web.restoreState(savedInstanceState);
+        else web.loadUrl(START);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        web.saveState(out);
+    }
+
+    /* ---------------- the page and its links ---------------- */
+    private class PortalClient extends WebViewClient {
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+            Uri u = req.getUrl();
+            if (!HOST.equals(u.getHost())) return null;                 // everything else (Apps Script, fonts…) goes to the internet
+            String path = u.getPath() == null ? "" : u.getPath();
+            if (!path.startsWith("/assets/")) return null;
+            String file = path.substring("/assets/".length());
+            try {
+                InputStream in = getAssets().open(file);
+                String ext = MimeTypeMap.getFileExtensionFromUrl(file);
+                String mime = ext == null ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
+                if (file.endsWith(".html")) mime = "text/html";
+                return new WebResourceResponse(mime == null ? "application/octet-stream" : mime, "utf-8", in);
+            } catch (IOException e) {
+                return null;
+            }
+        }
+
+        @Override
+        public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
+            Uri u = req.getUrl();
+            if (HOST.equals(u.getHost())) return false;
+            openOutside(u);                                              // mail, phone, web links → the phone's own apps
+            return true;
+        }
+
+        @Override
+        public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+            if (failingUrl != null && failingUrl.contains(HOST)) toast("The portal could not be opened: " + description);
+        }
+    }
+
+    private void openOutside(Uri u) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, u);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            toast("No app can open this link");
+        }
+    }
+
+    /* ---------------- choosing files (attendance files, signature, Excel import) ---------------- */
+    private class PortalChrome extends WebChromeClient {
+        @Override
+        public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+            if (fileCallback != null) fileCallback.onReceiveValue(null);
+            fileCallback = callback;
+            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            String[] types = params.getAcceptTypes();
+            if (types != null && types.length > 0 && types[0] != null && types[0].startsWith("image/")) pick.setType("image/*");
+            if (params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                startActivityForResult(Intent.createChooser(pick, "Choose file"), PICK_FILES);
+            } catch (Exception e) {
+                fileCallback = null;
+                toast("No file manager found on this phone");
+                return false;
+            }
+            return true;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_FILES || fileCallback == null) return;
+        Uri[] result = null;
+        if (resultCode == RESULT_OK && data != null) {
+            if (data.getClipData() != null) {
+                int n = data.getClipData().getItemCount();
+                result = new Uri[n];
+                for (int i = 0; i < n; i++) result[i] = data.getClipData().getItemAt(i).getUri();
+            } else if (data.getData() != null) {
+                result = new Uri[]{data.getData()};
+            }
+        }
+        fileCallback.onReceiveValue(result);
+        fileCallback = null;
+    }
+
+    /* ---------------- printing, downloads and links called from the portal ---------------- */
+    private class Bridge {
+        /** print / save as PDF – the portal passes the page to print */
+        @JavascriptInterface
+        public void printHtml(final String html, final String title) {
+            runOnUiThread(() -> printPage(html, title));
+        }
+
+        /** save an Excel / CSV / PDF file made by the portal into Downloads / EEC Portal */
+        @JavascriptInterface
+        public void saveFile(final String name, final String mime, final String base64) {
+            final byte[] bytes;
+            try { bytes = Base64.decode(base64, Base64.DEFAULT); } catch (Exception e) { toast("Download failed"); return; }
+            runOnUiThread(() -> writeDownload(name, mime, bytes));
+        }
+
+        @JavascriptInterface
+        public void openExternal(final String url) {
+            runOnUiThread(() -> openOutside(Uri.parse(url)));
+        }
+
+        @JavascriptInterface
+        public String version() { return BuildConfigVersion.name(MainActivity.this); }
+    }
+
+    private void printPage(String html, String title) {
+        final String job = (title == null || title.trim().isEmpty()) ? "EEC Portal" : title.trim();
+        final boolean landscape = html != null && html.replace(" ", "").toLowerCase().contains("landscape");
+        printView = new WebView(this);
+        printView.getSettings().setJavaScriptEnabled(false);
+        printView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView v, String url) {
+                PrintManager pm = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                PrintAttributes.Builder a = new PrintAttributes.Builder()
+                        .setMediaSize(landscape ? PrintAttributes.MediaSize.ISO_A4.asLandscape() : PrintAttributes.MediaSize.ISO_A4)
+                        .setColorMode(PrintAttributes.COLOR_MODE_COLOR);
+                if (pm != null) pm.print(job, v.createPrintDocumentAdapter(job), a.build());
+            }
+        });
+        printView.loadDataWithBaseURL("https://" + HOST + "/assets/", html, "text/html", "utf-8", null);
+    }
+
+    private void writeDownload(String name, String mime, byte[] bytes) {
+        String safe = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentResolver cr = getContentResolver();
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Downloads.DISPLAY_NAME, safe);
+                v.put(MediaStore.Downloads.MIME_TYPE, mime);
+                v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/EEC Portal");
+                Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) throw new IOException("no space");
+                try (OutputStream o = cr.openOutputStream(uri)) { if (o == null) throw new IOException("no space"); o.write(bytes); }
+                toast("Saved to Downloads / EEC Portal: " + safe);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, mime);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                try { startActivity(Intent.createChooser(i, "Open " + safe)); } catch (Exception ignored) { }
+            } else {
+                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 7);
+                    toast("Allow storage, then press Download again");
+                    return;
+                }
+                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "EEC Portal");
+                if (!dir.exists() && !dir.mkdirs()) throw new IOException("cannot create folder");
+                File f = new File(dir, safe);
+                try (FileOutputStream o = new FileOutputStream(f)) { o.write(bytes); }
+                toast("Saved to Downloads / EEC Portal: " + safe);
+            }
+        } catch (Exception e) {
+            toast("Could not save " + safe + ": " + e.getMessage());
+        }
+    }
+
+    private void toast(final String msg) {
+        runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+    }
+
+    /* ---------------- Back button: close the open box / menu, then go Home, then leave ---------------- */
+    @Override
+    public void onBackPressed() {
+        String js = "(function(){try{var v=document.getElementById('veil');if(v&&!v.classList.contains('hidden')){var c=v.querySelector('[data-close],.close,#sgNo,#cancel');if(c)c.click();else v.classList.add('hidden');return 'done';}"
+                + "var s=document.getElementById('side');if(s&&s.classList.contains('open')){s.classList.remove('open');return 'done';}"
+                + "var fr=[].slice.call(document.querySelectorAll('.stage iframe')).filter(function(f){return !f.classList.contains('hidden');})[0];"
+                + "if(fr){try{var m=fr.contentDocument.getElementById('modal')||fr.contentDocument.getElementById('overlay');if(m&&!m.classList.contains('hidden')&&m.offsetParent!==null){var b=m.querySelector('.close,[data-close],#mClose');if(b){b.click();return 'done';}}}catch(e){}}"
+                + "if(typeof CUR!=='undefined'&&CUR!=='home'&&typeof go==='function'){go('home');return 'done';}}catch(e){}return 'exit';})()";
+        web.evaluateJavascript(js, value -> {
+            if (value != null && value.contains("done")) return;
+            long now = System.currentTimeMillis();
+            if (now - lastBack < 2000) MainActivity.super.onBackPressed();
+            else { lastBack = now; toast("Press Back again to close the portal"); }
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (web != null) { web.destroy(); web = null; }
+        super.onDestroy();
+    }
+}

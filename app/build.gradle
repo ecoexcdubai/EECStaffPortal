@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Version: set automatically by the GitHub build (run number); 1 when built by hand.
+def buildNo = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+
+android {
+    namespace 'ae.eec.portal'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'ae.eec.portal'
+        minSdk 24            // Android 7.0 and newer
+        targetSdk 34
+        versionCode buildNo
+        versionName "1.0.${buildNo}"
+    }
+
+    signingConfigs {
+        release {
+            // The same key must sign every version, otherwise phones refuse the update. Keep keystore/eec-portal.jks safe.
+            storeFile file('../keystore/eec-portal.jks')
+            storePassword System.getenv('EEC_KEYSTORE_PASSWORD') ?: 'EECportal2026'
+            keyAlias 'eecportal'
+            keyPassword System.getenv('EEC_KEY_PASSWORD') ?: 'EECportal2026'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
