@@ -28,7 +28,10 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.Toast;
+import android.view.WindowInsets;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -52,6 +55,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private WebView printView;            // kept while Android prints, otherwise it is garbage-collected
     private long lastBack = 0;
+    private String pendingOpen = null;    // a tapped notification: the page to open once the portal is loaded
+    private boolean pageReady = false;
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
@@ -59,7 +64,28 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         web = new WebView(this);
         web.setBackgroundColor(Color.parseColor("#151B3D"));
-        setContentView(web, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        /* Android 15+ draws apps under the status / navigation bars: keep the portal inside the free area
+           (and above the keyboard) by padding the frame around it; the bars show the navy frame colour. */
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(Color.parseColor("#151B3D"));
+        frame.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets i = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                l = i.left; t = i.top; r = i.right; b = i.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft(); t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight(); b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(l, t, r, b);
+            return insets;
+        });
+        setContentView(frame, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        /* Android 13+ (and always from Android 16): the Back gesture comes through this callback */
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBack);
+        }
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -79,8 +105,39 @@ public class MainActivity extends Activity {
         web.setWebViewClient(new PortalClient());
         web.setWebChromeClient(new PortalChrome());
 
+        Notify.channel(this);
+        pendingOpen = getIntent() == null ? null : getIntent().getStringExtra("open");
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START);
+        if (Notify.prefs(this).getString("token", "").length() > 0) Notify.schedule(this);   // keep the background check planned
+    }
+
+    /* a notification tapped while the app is already open */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String o = intent == null ? null : intent.getStringExtra("open");
+        if (o != null) { pendingOpen = o; if (pageReady) openPending(); }
+    }
+
+    private void openPending() {
+        if (pendingOpen == null || web == null) return;
+        final String o = pendingOpen.replaceAll("[^a-z]", "");
+        pendingOpen = null;
+        web.postDelayed(() -> { if (web != null) web.evaluateJavascript("window.eecOpen&&window.eecOpen('" + o + "')", null); }, 600);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        Notify.visible = true;
+        if (web != null) web.evaluateJavascript("typeof nPoll==='function'&&nPoll()", null);   // fresh count when the app comes back
+    }
+
+    @Override
+    protected void onPause() {
+        Notify.visible = false;
+        super.onPause();
     }
 
     @Override
@@ -115,6 +172,11 @@ public class MainActivity extends Activity {
             if (HOST.equals(u.getHost())) return false;
             openOutside(u);                                              // mail, phone, web links → the phone's own apps
             return true;
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            if (url != null && url.contains(HOST)) { pageReady = true; openPending(); }
         }
 
         @Override
@@ -197,6 +259,36 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String version() { return BuildConfigVersion.name(MainActivity.this); }
+
+        /** signed in: keep the sign-in and start the background check for approvals */
+        @JavascriptInterface
+        public void setSession(String url, String token, String id, String name) {
+            if (url == null || token == null || url.isEmpty() || token.isEmpty()) return;
+            Notify.saveSession(MainActivity.this, url, token, id == null ? "" : id, name == null ? "" : name);
+            runOnUiThread(MainActivity.this::askNotifications);
+        }
+
+        /** signed out (or the session ended): stop the background check */
+        @JavascriptInterface
+        public void clearSession() { Notify.clearSession(MainActivity.this); }
+
+        /** items already shown on the screen – the phone does not notify them again */
+        @JavascriptInterface
+        public void markSeen(String keys) { if (keys != null) Notify.markSeen(MainActivity.this, keys); }
+
+        @JavascriptInterface
+        public boolean notificationsAllowed() {
+            return Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
+        }
+    }
+
+    /** Android 13+: ask once for permission to show notifications */
+    private void askNotifications() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED) return;
+        if (Notify.prefs(this).getBoolean("askedNote", false)) return;
+        Notify.prefs(this).edit().putBoolean("askedNote", true).apply();
+        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
     }
 
     private void printPage(String html, String title) {
@@ -257,7 +349,10 @@ public class MainActivity extends Activity {
 
     /* ---------------- Back button: close the open box / menu, then go Home, then leave ---------------- */
     @Override
-    public void onBackPressed() {
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() { handleBack(); }          // Android 12 and older
+
+    private void handleBack() {
         String js = "(function(){try{var v=document.getElementById('veil');if(v&&!v.classList.contains('hidden')){var c=v.querySelector('[data-close],.close,#sgNo,#cancel');if(c)c.click();else v.classList.add('hidden');return 'done';}"
                 + "var s=document.getElementById('side');if(s&&s.classList.contains('open')){s.classList.remove('open');return 'done';}"
                 + "var fr=[].slice.call(document.querySelectorAll('.stage iframe')).filter(function(f){return !f.classList.contains('hidden');})[0];"
@@ -266,7 +361,7 @@ public class MainActivity extends Activity {
         web.evaluateJavascript(js, value -> {
             if (value != null && value.contains("done")) return;
             long now = System.currentTimeMillis();
-            if (now - lastBack < 2000) MainActivity.super.onBackPressed();
+            if (now - lastBack < 2000) finish();
             else { lastBack = now; toast("Press Back again to close the portal"); }
         });
     }

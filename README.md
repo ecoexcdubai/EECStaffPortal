@@ -12,6 +12,14 @@ browser version – nothing changes on the server.
   * **Excel / CSV downloads** are saved to **Downloads › EEC Portal** and offered to open.
   * **Choosing files** (attendance files – several at once –, signature picture, Excel import) opens the phone's file picker.
   * **Back button**: closes the open window or menu, then goes Home; press twice on Home to leave.
+  * **Stays signed in** until **Sign out** (or until the password is changed or reset by the IT Manager).
+  * **Approval notifications**: about every 15 minutes – also when the app is closed and after the phone restarts –
+    the app checks what is waiting for the signed-in person's approval (staff requests, comp off claims, branch
+    closing, duty rosters, IT checklist reviews, payroll) and shows a phone notification for anything new. Tapping
+    it opens the approvals. Android 13+ asks once to allow notifications – choose **Allow**.
+    Phones in strong battery-saving mode may check less often; for staff who approve, set the app's battery use to
+    **Unrestricted** (Settings ▸ Apps ▸ EEC Portal ▸ Battery).
+  * **Phone layout**: bottom bar (Home · Requests · Approvals · Payslips · Menu) and a bell with the count waiting.
 
 ## Build the APK – easiest: GitHub (free, no software needed)
 
