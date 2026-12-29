@@ -19,6 +19,7 @@ import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.ValueCallback;
@@ -34,6 +35,11 @@ import android.view.WindowInsets;
 import android.window.OnBackInvokedDispatcher;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
+import android.content.SharedPreferences;
+import org.json.JSONObject;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -99,6 +105,7 @@ public class MainActivity extends Activity {
         s.setSupportMultipleWindows(false);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        s.setGeolocationEnabled(true);              // outside check-in / check-out can save where the staff is
         s.setUserAgentString(s.getUserAgentString() + " EECPortalApp/" + BuildConfigVersion.name(this));
 
         web.addJavascriptInterface(new Bridge(), "AndroidApp");
@@ -132,6 +139,7 @@ public class MainActivity extends Activity {
         super.onResume();
         Notify.visible = true;
         if (web != null) web.evaluateJavascript("typeof nPoll==='function'&&nPoll()", null);   // fresh count when the app comes back
+        liveCheckSoon();                                                             // opening / reopening the app picks up a newly published portal
     }
 
     @Override
@@ -156,7 +164,8 @@ public class MainActivity extends Activity {
             if (!path.startsWith("/assets/")) return null;
             String file = path.substring("/assets/".length());
             try {
-                InputStream in = getAssets().open(file);
+                File live = liveFile();
+                InputStream in = file.equals("index.html") && live.exists() ? new FileInputStream(live) : getAssets().open(file);   // newest published portal, else the built-in copy
                 String ext = MimeTypeMap.getFileExtensionFromUrl(file);
                 String mime = ext == null ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase());
                 if (file.endsWith(".html")) mime = "text/html";
@@ -195,8 +204,78 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final int GEO_REQ = 11;
+    private String geoOrigin;
+    private GeolocationPermissions.Callback geoCallback;
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == GEO_REQ && geoCallback != null) {
+            boolean ok = false;
+            for (int r : results) if (r == PackageManager.PERMISSION_GRANTED) ok = true;
+            geoCallback.invoke(geoOrigin, ok, false);   // without permission the check-in is still saved, only without the place
+            geoCallback = null; geoOrigin = null;
+        }
+    }
+
+    /* ---------------- live portal update ----------------
+       The IT Manager publishes the newest portal (Settings ▸ Mobile App Update). Each time the app opens, it asks the
+       Apps Script for the published version and downloads it when it changed (SHA-256 checked). The page then shows
+       "New version ready – Reload". No new APK is needed for portal changes. */
+    private File liveFile() { return new File(getFilesDir(), "portal_live.html"); }
+    private SharedPreferences livePrefs() { return getSharedPreferences("eec.live", Context.MODE_PRIVATE); }
+    private boolean liveBusy = false;
+
+    private void liveCheckSoon() {
+        if (liveBusy) return;
+        liveBusy = true;
+        new Thread(() -> { try { liveCheck(); } catch (Exception ignored) { } finally { liveBusy = false; } }).start();
+    }
+
+    private String liveUrl() {
+        String url = Notify.prefs(this).getString("url", "");
+        if (url != null && url.startsWith("https://")) return url;
+        try (InputStream in = getAssets().open("index.html")) {                    // not signed in yet: the link built into the portal
+            byte[] buf = new byte[200000]; int n = in.read(buf);
+            String head = new String(buf, 0, Math.max(n, 0), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("DEFAULT_URL = '(https://[^']+)'").matcher(head);
+            return m.find() ? m.group(1) : "";
+        } catch (Exception e) { return ""; }
+    }
+
+    private void liveCheck() throws Exception {
+        String url = liveUrl(); if (url.isEmpty()) return;
+        JSONObject info = new JSONObject(Notify.get(url + (url.contains("?") ? "&" : "?") + "app=ver"));
+        String hash = info.optString("hash", ""), v = info.optString("v", "");
+        if (hash.isEmpty() || (hash.equals(livePrefs().getString("hash", "")) && liveFile().exists())) return;
+        String html = Notify.get(url + (url.contains("?") ? "&" : "?") + "app=portal&h=" + hash.substring(0, 12));
+        if (html.length() < 10000 || !html.contains("MODULE_SRC")) return;
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        StringBuilder hex = new StringBuilder();
+        for (byte b : md.digest(html.getBytes(StandardCharsets.UTF_8))) hex.append(String.format("%02x", b));
+        if (!hex.toString().equalsIgnoreCase(hash)) return;                           // incomplete / changed on the way: keep the old one
+        File tmp = new File(getFilesDir(), "portal_live.tmp");
+        try (OutputStream o = new FileOutputStream(tmp)) { o.write(html.getBytes(StandardCharsets.UTF_8)); }
+        if (!tmp.renameTo(liveFile())) { liveFile().delete(); if (!tmp.renameTo(liveFile())) return; }
+        livePrefs().edit().putString("hash", hash).putString("v", v).apply();
+        final String js = "window.eecAppUpdated&&window.eecAppUpdated(" + JSONObject.quote(v) + ")";
+        runOnUiThread(() -> { if (web != null) web.evaluateJavascript(js, null); });
+    }
+
     /* ---------------- choosing files (attendance files, signature, Excel import) ---------------- */
     private class PortalChrome extends WebChromeClient {
+        /* location for the outside check-in: ask Android once, then answer the page */
+        @Override
+        public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
+            if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                callback.invoke(origin, true, false);
+                return;
+            }
+            geoOrigin = origin; geoCallback = callback;
+            requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}, GEO_REQ);
+        }
         @Override
         public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
             if (fileCallback != null) fileCallback.onReceiveValue(null);

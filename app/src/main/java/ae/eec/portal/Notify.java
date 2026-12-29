@@ -153,6 +153,30 @@ final class Notify {
     }
 
     /** POST to the Apps Script web app; it answers with a redirect that is read with GET */
+    /** GET (follows the Apps Script redirect) – used for the live portal update */
+    static String get(String url) throws Exception {
+        HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+        h.setInstanceFollowRedirects(false);
+        h.setConnectTimeout(20000); h.setReadTimeout(60000);
+        int code = h.getResponseCode();
+        for (int hop = 0; hop < 5 && code >= 300 && code < 400; hop++) {
+            String loc = h.getHeaderField("Location");
+            h.disconnect();
+            if (loc == null) break;
+            h = (HttpURLConnection) new URL(loc).openConnection();
+            h.setInstanceFollowRedirects(false);
+            h.setConnectTimeout(20000); h.setReadTimeout(60000);
+            code = h.getResponseCode();
+        }
+        if (code >= 400) { h.disconnect(); throw new Exception("HTTP " + code); }
+        try (InputStream in = h.getInputStream()) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384]; int n;
+            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+            return bo.toString("UTF-8");
+        } finally { h.disconnect(); }
+    }
+
     static String post(String url, String body) throws Exception {
         HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
         h.setInstanceFollowRedirects(false);
